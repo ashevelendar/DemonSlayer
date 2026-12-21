@@ -1,0 +1,646 @@
+Option Explicit
+
+Private Const SOURCE_FOLDER As String = "\\samworthbrothers.co.uk\DFS\SAM\AX Master Data\FFFN Load Files\FFN Data"
+Private Const SOURCE_FILE_BASE As String = "S04StoreData"
+Private Const CODES_SHEET As String = "CodesGoHere"
+Private Const OUTPUT_SHEET As String = "Stores S04 XZY XXXXYYZZ"
+
+Public Sub Build_Stores_From_S04StoreData()
+    Dim wsCodes As Worksheet
+    Dim wsOut As Worksheet
+    Dim wsSource As Worksheet
+    Dim wbSource As Workbook
+    Dim openedByMacro As Boolean
+
+    Dim inputKeys As Object
+    Dim inputLabels As Object
+    Dim foundKeys As Object
+    Dim numericInputKeys As Object
+    Dim srcHeaders As Object
+    Dim dstHeaders As Object
+
+    Dim srcData As Variant
+    Dim sourceLastRow As Long
+    Dim sourceLastCol As Long
+    Dim destinationLastCol As Long
+    Dim previousOutputLastRow As Long
+    Dim outputRow As Long
+    Dim sourceRow As Long
+    Dim matched As Boolean
+
+    Dim keyA As String
+    Dim keyB As String
+    Dim trailingDigits As String
+    Dim storeCode As String
+    Dim first3 As String
+    Dim combinedCodes As String
+    Dim missingCodes As String
+    Dim dictionaryKey As Variant
+
+    Dim oldCalculation As XlCalculation
+    Dim finalMessage As String
+    Dim finalIcon As VbMsgBoxStyle
+
+    On Error GoTo ErrorHandler
+
+    oldCalculation = Application.Calculation
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    Application.DisplayAlerts = False
+    Application.Calculation = xlCalculationManual
+    Application.StatusBar = "Reading the requested store codes..."
+
+    Set wsCodes = ThisWorkbook.Worksheets(CODES_SHEET)
+    Set wsOut = ThisWorkbook.Worksheets(OUTPUT_SHEET)
+
+    Set inputKeys = CreateObject("Scripting.Dictionary")
+    Set inputLabels = CreateObject("Scripting.Dictionary")
+    Set foundKeys = CreateObject("Scripting.Dictionary")
+    Set numericInputKeys = CreateObject("Scripting.Dictionary")
+
+    inputKeys.CompareMode = vbTextCompare
+    inputLabels.CompareMode = vbTextCompare
+    foundKeys.CompareMode = vbTextCompare
+    numericInputKeys.CompareMode = vbTextCompare
+
+    ReadRequestedCodes wsCodes, inputKeys, inputLabels, foundKeys, numericInputKeys, combinedCodes
+    wsCodes.Range("B2").value = combinedCodes
+
+    If inputKeys.Count = 0 Then
+        finalMessage = "There are no store codes or store names in CodesGoHere!A2:A21."
+        finalIcon = vbExclamation
+        GoTo SafeExit
+    End If
+
+    Application.StatusBar = "Opening S04StoreData..."
+    Set wbSource = GetSourceWorkbook(openedByMacro)
+    Set wsSource = FindSourceSheet(wbSource)
+
+    sourceLastRow = LastRowInEitherColumn(wsSource, 1, 2)
+    sourceLastCol = wsSource.Cells(1, wsSource.Columns.Count).End(xlToLeft).Column
+
+    If sourceLastRow < 2 Then
+        Err.Raise vbObjectError + 1000, , "The source sheet does not contain any store data beneath its headers."
+    End If
+
+    srcData = wsSource.Range(wsSource.Cells(1, 1), wsSource.Cells(sourceLastRow, sourceLastCol)).Value2
+
+    Set srcHeaders = BuildSourceHeaderMap(srcData, sourceLastCol)
+    Set dstHeaders = BuildDestinationHeaderMap(wsOut)
+
+    If Not srcHeaders.Exists("WSSTOR") Then
+        Err.Raise vbObjectError + 1001, , "The source sheet is missing the WSSTOR header."
+    End If
+
+    If Not dstHeaders.Exists("SOSTOR") Then
+        Err.Raise vbObjectError + 1002, , "The output sheet is missing the SOSTOR header."
+    End If
+
+    destinationLastCol = wsOut.Cells(1, wsOut.Columns.Count).End(xlToLeft).Column
+    previousOutputLastRow = LastUsedRow(wsOut)
+
+    If previousOutputLastRow >= 2 Then
+        With wsOut.Range(wsOut.Cells(2, 1), wsOut.Cells(previousOutputLastRow, destinationLastCol))
+            .ClearContents
+        End With
+
+        wsOut.Range("H2:J" & previousOutputLastRow).Interior.ColorIndex = xlNone
+    End If
+
+    outputRow = 2
+    Application.StatusBar = "Searching columns A and B in S04StoreData..."
+
+    For sourceRow = 2 To sourceLastRow
+        keyA = CleanText(srcData(sourceRow, 1))
+        keyB = CleanText(srcData(sourceRow, 2))
+        matched = False
+
+        If keyA <> "" Then
+            If inputKeys.Exists(keyA) Then
+                foundKeys(keyA) = True
+                matched = True
+            Else
+                ' CodesGoHere may contain only the numeric part of a source code.
+                ' Example: 85328 should match IND85328.
+                trailingDigits = ExtractTrailingDigits(keyA)
+
+                If trailingDigits <> "" Then
+                    If numericInputKeys.Exists(trailingDigits) Then
+                        foundKeys(CStr(numericInputKeys(trailingDigits))) = True
+                        matched = True
+                    End If
+                End If
+            End If
+        End If
+
+        If keyB <> "" Then
+            If inputKeys.Exists(keyB) Then
+                foundKeys(keyB) = True
+                matched = True
+            End If
+        End If
+
+        If matched Then
+            CopyMatchingSourceFields srcData, sourceRow, srcHeaders, wsOut, outputRow, dstHeaders
+
+            storeCode = CleanText(srcData(sourceRow, 1))
+            first3 = Left$(storeCode, 3)
+
+            ApplyStaticStoreValues wsOut, outputRow, first3
+            HighlightMissingAddressFields wsOut, outputRow
+
+            outputRow = outputRow + 1
+        End If
+    Next sourceRow
+
+    If outputRow > 2 Then
+        SortOutputByStoreCode wsOut, outputRow - 1, destinationLastCol
+    End If
+
+    For Each dictionaryKey In inputKeys.Keys
+        If foundKeys(dictionaryKey) = False Then
+            If missingCodes <> "" Then missingCodes = missingCodes & vbCrLf
+            missingCodes = missingCodes & inputLabels(dictionaryKey)
+        End If
+    Next dictionaryKey
+
+    If outputRow = 2 Then
+        finalMessage = "None of the entries in CodesGoHere!A2:A21 were found in columns A or B of S04StoreData."
+        finalIcon = vbExclamation
+    ElseIf missingCodes <> "" Then
+        finalMessage = (outputRow - 2) & " matching store row(s) were added to '" & OUTPUT_SHEET & "'." & _
+                       vbCrLf & vbCrLf & _
+                       "These entries were not found:" & vbCrLf & missingCodes
+        finalIcon = vbExclamation
+    Else
+        finalMessage = (outputRow - 2) & " matching store row(s) were added to '" & OUTPUT_SHEET & "'."
+        finalIcon = vbInformation
+    End If
+
+SafeExit:
+    On Error Resume Next
+
+    If openedByMacro Then
+        If Not wbSource Is Nothing Then wbSource.Close SaveChanges:=False
+    End If
+
+    Application.StatusBar = False
+    Application.Calculation = oldCalculation
+    Application.DisplayAlerts = True
+    Application.EnableEvents = True
+    Application.ScreenUpdating = True
+
+    On Error GoTo 0
+
+    If finalMessage <> "" Then
+        MsgBox finalMessage, finalIcon, "S04 Store Data"
+    End If
+
+    Exit Sub
+
+ErrorHandler:
+    finalMessage = "The macro stopped because of the following problem:" & vbCrLf & vbCrLf & Err.Description
+    finalIcon = vbCritical
+    Resume SafeExit
+End Sub
+
+Private Sub ReadRequestedCodes(ByVal wsCodes As Worksheet, _
+                               ByVal inputKeys As Object, _
+                               ByVal inputLabels As Object, _
+                               ByVal foundKeys As Object, _
+                               ByVal numericInputKeys As Object, _
+                               ByRef combinedCodes As String)
+    Dim rowNumber As Long
+    Dim originalValue As String
+    Dim cleanedValue As String
+
+    combinedCodes = ""
+
+    For rowNumber = 2 To 21
+        If IsError(wsCodes.Cells(rowNumber, "A").value) Then
+            originalValue = ""
+        Else
+            originalValue = Trim$(CStr(wsCodes.Cells(rowNumber, "A").value))
+        End If
+
+        cleanedValue = CleanText(originalValue)
+
+        If cleanedValue <> "" Then
+            If combinedCodes = "" Then
+                combinedCodes = cleanedValue
+            Else
+                combinedCodes = combinedCodes & " " & cleanedValue
+            End If
+
+            If Not inputKeys.Exists(cleanedValue) Then
+                inputKeys.Add cleanedValue, True
+                inputLabels.Add cleanedValue, originalValue
+                foundKeys.Add cleanedValue, False
+
+                If IsDigitsOnly(cleanedValue) Then
+                    If Not numericInputKeys.Exists(cleanedValue) Then
+                        numericInputKeys.Add cleanedValue, cleanedValue
+                    End If
+                End If
+            End If
+        End If
+    Next rowNumber
+End Sub
+
+Private Function GetSourceWorkbook(ByRef openedByMacro As Boolean) As Workbook
+    Dim wb As Workbook
+    Dim sourcePath As String
+
+    openedByMacro = False
+
+    For Each wb In Application.Workbooks
+        If StrComp(fileBaseName(wb.Name), SOURCE_FILE_BASE, vbTextCompare) = 0 Then
+            Set GetSourceWorkbook = wb
+            Exit Function
+        End If
+    Next wb
+
+    sourcePath = FindSourceFile()
+
+    If sourcePath = "" Then
+        Err.Raise vbObjectError + 1003, , _
+                  "The workbook '" & SOURCE_FILE_BASE & "' could not be found in:" & vbCrLf & SOURCE_FOLDER
+    End If
+
+    Set GetSourceWorkbook = Workbooks.Open( _
+        fileName:=sourcePath, _
+        UpdateLinks:=0, _
+        ReadOnly:=True, _
+        AddToMru:=False, _
+        Notify:=False)
+
+    openedByMacro = True
+End Function
+
+Private Function FindSourceFile() As String
+    Dim extensions As Variant
+    Dim extensionValue As Variant
+    Dim fileName As String
+    Dim fullPath As String
+
+    extensions = Array(".xlsx", ".xlsm", ".xlsb", ".xls", ".csv")
+
+    For Each extensionValue In extensions
+        fullPath = SOURCE_FOLDER & "\" & SOURCE_FILE_BASE & CStr(extensionValue)
+        fileName = Dir$(fullPath, vbNormal Or vbReadOnly Or vbHidden Or vbSystem)
+
+        If fileName <> "" Then
+            If Left$(fileName, 2) <> "~$" Then
+                FindSourceFile = SOURCE_FOLDER & "\" & fileName
+                Exit Function
+            End If
+        End If
+    Next extensionValue
+End Function
+
+Private Function FindSourceSheet(ByVal wbSource As Workbook) As Worksheet
+    Dim ws As Worksheet
+    Dim headerA As String
+    Dim headerB As String
+
+    For Each ws In wbSource.Worksheets
+        headerA = NormalizeHeader(ws.Cells(1, 1).value)
+        headerB = NormalizeHeader(ws.Cells(1, 2).value)
+
+        If headerA = "WSSTOR" And headerB = "SOSTNM" Then
+            Set FindSourceSheet = ws
+            Exit Function
+        End If
+    Next ws
+
+    Err.Raise vbObjectError + 1004, , _
+              "No worksheet in S04StoreData has WSSTOR in A1 and SOSTNM in B1."
+End Function
+
+Private Function BuildSourceHeaderMap(ByRef sourceData As Variant, ByVal sourceLastCol As Long) As Object
+    Dim headerMap As Object
+    Dim columnNumber As Long
+    Dim headerName As String
+
+    Set headerMap = CreateObject("Scripting.Dictionary")
+    headerMap.CompareMode = vbTextCompare
+
+    For columnNumber = 1 To sourceLastCol
+        headerName = NormalizeHeader(sourceData(1, columnNumber))
+
+        If headerName <> "" Then
+            If Not headerMap.Exists(headerName) Then
+                headerMap.Add headerName, columnNumber
+            End If
+        End If
+    Next columnNumber
+
+    Set BuildSourceHeaderMap = headerMap
+End Function
+
+Private Function BuildDestinationHeaderMap(ByVal wsOut As Worksheet) As Object
+    Dim headerMap As Object
+    Dim lastColumn As Long
+    Dim columnNumber As Long
+    Dim headerName As String
+
+    Set headerMap = CreateObject("Scripting.Dictionary")
+    headerMap.CompareMode = vbTextCompare
+
+    lastColumn = wsOut.Cells(1, wsOut.Columns.Count).End(xlToLeft).Column
+
+    For columnNumber = 1 To lastColumn
+        headerName = NormalizeHeader(wsOut.Cells(1, columnNumber).value)
+
+        If headerName <> "" Then
+            If Not headerMap.Exists(headerName) Then
+                headerMap.Add headerName, columnNumber
+            End If
+        End If
+    Next columnNumber
+
+    Set BuildDestinationHeaderMap = headerMap
+End Function
+
+Private Sub CopyMatchingSourceFields(ByRef sourceData As Variant, _
+                                     ByVal sourceRow As Long, _
+                                     ByVal sourceHeaders As Object, _
+                                     ByVal wsOut As Worksheet, _
+                                     ByVal outputRow As Long, _
+                                     ByVal destinationHeaders As Object)
+    Dim sourceHeader As Variant
+    Dim destinationHeader As String
+    Dim sourceColumn As Long
+    Dim destinationColumn As Long
+
+    For Each sourceHeader In sourceHeaders.Keys
+        destinationHeader = CStr(sourceHeader)
+
+        ' S04StoreData calls the store-code field WSSTOR.
+        ' The upload template calls the same field SOSTOR.
+        If StrComp(destinationHeader, "WSSTOR", vbTextCompare) = 0 Then
+            destinationHeader = "SOSTOR"
+        End If
+
+        If destinationHeaders.Exists(destinationHeader) Then
+            sourceColumn = CLng(sourceHeaders(sourceHeader))
+            destinationColumn = CLng(destinationHeaders(destinationHeader))
+
+            wsOut.Cells(outputRow, destinationColumn).value = CleanOutputValue(sourceData(sourceRow, sourceColumn))
+        End If
+    Next sourceHeader
+End Sub
+
+Private Sub ApplyStaticStoreValues(ByVal wsOut As Worksheet, ByVal outputRow As Long, ByVal first3 As String)
+    Dim poBoxFlag As Boolean
+
+    wsOut.Cells(outputRow, "A").value = first3 & Format$(Date, "yymmdd")
+    wsOut.Cells(outputRow, "B").value = "S04"
+
+    wsOut.Cells(outputRow, "K").value = 826
+
+    poBoxFlag = ContainsPOBox(wsOut.Cells(outputRow, "F").value) Or _
+                ContainsPOBox(wsOut.Cells(outputRow, "G").value)
+
+    If poBoxFlag Then
+        wsOut.Cells(outputRow, "L").value = "123456789"
+    Else
+        wsOut.Cells(outputRow, "L").value = ""
+    End If
+
+    wsOut.Cells(outputRow, "N").value = 0
+    wsOut.Cells(outputRow, "S").value = 10
+    wsOut.Cells(outputRow, "T").Resize(1, 3).value = 0
+    wsOut.Cells(outputRow, "W").value = first3
+    wsOut.Cells(outputRow, "AC").value = "N"
+    wsOut.Cells(outputRow, "AD").value = "BX1"
+    wsOut.Cells(outputRow, "AE").value = 5
+    wsOut.Cells(outputRow, "AH").value = "S04"
+    wsOut.Cells(outputRow, "AI").value = 0
+    wsOut.Cells(outputRow, "AJ").value = "D"
+    wsOut.Cells(outputRow, "AS").Resize(1, 3).value = 1
+    wsOut.Cells(outputRow, "AX").value = 0
+    wsOut.Cells(outputRow, "BE").Resize(1, 3).value = 0
+    wsOut.Cells(outputRow, "BK").Resize(1, 9).value = ""
+    wsOut.Cells(outputRow, "BT").value = "Y"
+    wsOut.Cells(outputRow, "BU").Resize(1, 10).value = ""
+    wsOut.Cells(outputRow, "CC").value = 6
+    wsOut.Cells(outputRow, "CD").Resize(1, 2).value = 0
+End Sub
+
+Private Sub HighlightMissingAddressFields(ByVal wsOut As Worksheet, ByVal outputRow As Long)
+    Dim columnName As Variant
+
+    For Each columnName In Array("H", "I", "J")
+        With wsOut.Cells(outputRow, CStr(columnName))
+            If Trim$(CStr(.value)) = "" Then
+                .Interior.Color = RGB(255, 0, 0)
+            Else
+                .Interior.ColorIndex = xlNone
+            End If
+        End With
+    Next columnName
+End Sub
+
+Private Sub SortOutputByStoreCode(ByVal wsOut As Worksheet, _
+                                  ByVal lastOutputRow As Long, _
+                                  ByVal lastOutputColumn As Long)
+    With wsOut.Sort
+        .SortFields.Clear
+        .SortFields.Add Key:=wsOut.Range("C2:C" & lastOutputRow), _
+                        SortOn:=xlSortOnValues, _
+                        Order:=xlAscending, _
+                        DataOption:=xlSortNormal
+
+        .SetRange wsOut.Range(wsOut.Cells(1, 1), wsOut.Cells(lastOutputRow, lastOutputColumn))
+        .Header = xlYes
+        .MatchCase = False
+        .Orientation = xlTopToBottom
+        .Apply
+    End With
+End Sub
+
+Private Function LastRowInEitherColumn(ByVal ws As Worksheet, _
+                                       ByVal firstColumn As Long, _
+                                       ByVal secondColumn As Long) As Long
+    Dim firstLastRow As Long
+    Dim secondLastRow As Long
+
+    firstLastRow = ws.Cells(ws.Rows.Count, firstColumn).End(xlUp).Row
+    secondLastRow = ws.Cells(ws.Rows.Count, secondColumn).End(xlUp).Row
+
+    If firstLastRow > secondLastRow Then
+        LastRowInEitherColumn = firstLastRow
+    Else
+        LastRowInEitherColumn = secondLastRow
+    End If
+End Function
+
+Private Function LastUsedRow(ByVal ws As Worksheet) As Long
+    Dim lastCell As Range
+
+    Set lastCell = ws.Cells.Find( _
+        What:="*", _
+        After:=ws.Cells(1, 1), _
+        LookIn:=xlFormulas, _
+        LookAt:=xlPart, _
+        SearchOrder:=xlByRows, _
+        SearchDirection:=xlPrevious, _
+        MatchCase:=False)
+
+    If lastCell Is Nothing Then
+        LastUsedRow = 1
+    Else
+        LastUsedRow = lastCell.Row
+    End If
+End Function
+
+Private Function fileBaseName(ByVal fileName As String) As String
+    Dim dotPosition As Long
+
+    dotPosition = InStrRev(fileName, ".")
+
+    If dotPosition > 1 Then
+        fileBaseName = Left$(fileName, dotPosition - 1)
+    Else
+        fileBaseName = fileName
+    End If
+End Function
+
+Private Function NormalizeHeader(ByVal value As Variant) As String
+    If IsError(value) Or IsEmpty(value) Or IsNull(value) Then
+        NormalizeHeader = ""
+    Else
+        NormalizeHeader = UCase$(Trim$(Replace(CStr(value), Chr$(160), " ")))
+    End If
+End Function
+
+Private Function CleanOutputValue(ByVal value As Variant) As Variant
+    If IsError(value) Or IsEmpty(value) Or IsNull(value) Then
+        CleanOutputValue = ""
+    ElseIf VarType(value) = vbString Then
+        CleanOutputValue = CleanText(value)
+    Else
+        CleanOutputValue = value
+    End If
+End Function
+
+Private Function CleanText(ByVal value As Variant) As String
+    Dim textValue As String
+    Dim characterNumber As Long
+
+    If IsError(value) Or IsEmpty(value) Or IsNull(value) Then
+        CleanText = ""
+        Exit Function
+    End If
+
+    textValue = CStr(value)
+
+    For characterNumber = 0 To 31
+        textValue = Replace(textValue, Chr$(characterNumber), "")
+    Next characterNumber
+
+    textValue = Replace(textValue, Chr$(160), " ")
+    textValue = Replace(textValue, ",", "")
+    textValue = Replace(textValue, "'", "")
+    textValue = Replace(textValue, Chr$(34), "")
+    textValue = Replace(textValue, ".", "")
+    textValue = RemoveAccents(textValue)
+
+    Do While InStr(1, textValue, "  ", vbBinaryCompare) > 0
+        textValue = Replace(textValue, "  ", " ")
+    Loop
+
+    CleanText = UCase$(Trim$(textValue))
+End Function
+
+Private Function RemoveAccents(ByVal value As String) As String
+    Dim characterCodes As Variant
+    Dim replacements As Variant
+    Dim itemNumber As Long
+
+    characterCodes = Array( _
+        &HE1, &HE0, &HE2, &HE4, &HE3, &HE5, _
+        &HE9, &HE8, &HEA, &HEB, _
+        &HED, &HEC, &HEE, &HEF, _
+        &HF3, &HF2, &HF4, &HF6, &HF5, _
+        &HFA, &HF9, &HFB, &HFC, _
+        &HE7, &HF1, _
+        &HC1, &HC0, &HC2, &HC4, &HC3, &HC5, _
+        &HC9, &HC8, &HCA, &HCB, _
+        &HCD, &HCC, &HCE, &HCF, _
+        &HD3, &HD2, &HD4, &HD6, &HD5, _
+        &HDA, &HD9, &HDB, &HDC, _
+        &HC7, &HD1, _
+        &H103, &H102, &HEE, &HCE, &H219, &H218, &H21B, &H21A)
+
+    replacements = Array( _
+        "a", "a", "a", "a", "a", "a", _
+        "e", "e", "e", "e", _
+        "i", "i", "i", "i", _
+        "o", "o", "o", "o", "o", _
+        "u", "u", "u", "u", _
+        "c", "n", _
+        "A", "A", "A", "A", "A", "A", _
+        "E", "E", "E", "E", _
+        "I", "I", "I", "I", _
+        "O", "O", "O", "O", "O", _
+        "U", "U", "U", "U", _
+        "C", "N", _
+        "a", "A", "i", "I", "s", "S", "t", "T")
+
+    For itemNumber = LBound(characterCodes) To UBound(characterCodes)
+        value = Replace(value, ChrW(CLng(characterCodes(itemNumber))), CStr(replacements(itemNumber)))
+    Next itemNumber
+
+    RemoveAccents = value
+End Function
+
+
+Private Function IsDigitsOnly(ByVal value As String) As Boolean
+    Dim characterNumber As Long
+    Dim currentCharacter As String
+
+    value = Trim$(value)
+
+    If value = "" Then Exit Function
+
+    For characterNumber = 1 To Len(value)
+        currentCharacter = Mid$(value, characterNumber, 1)
+
+        If currentCharacter < "0" Or currentCharacter > "9" Then
+            Exit Function
+        End If
+    Next characterNumber
+
+    IsDigitsOnly = True
+End Function
+
+Private Function ExtractTrailingDigits(ByVal value As String) As String
+    Dim characterNumber As Long
+    Dim currentCharacter As String
+    Dim result As String
+
+    value = Trim$(value)
+
+    For characterNumber = Len(value) To 1 Step -1
+        currentCharacter = Mid$(value, characterNumber, 1)
+
+        If currentCharacter >= "0" And currentCharacter <= "9" Then
+            result = currentCharacter & result
+        Else
+            Exit For
+        End If
+    Next characterNumber
+
+    ExtractTrailingDigits = result
+End Function
+
+Private Function ContainsPOBox(ByVal value As String) As Boolean
+    value = LCase$(value)
+
+    ContainsPOBox = (InStr(1, value, "po box", vbTextCompare) > 0 Or _
+                     InStr(1, value, "pobox", vbTextCompare) > 0 Or _
+                     InStr(1, value, "p.o box", vbTextCompare) > 0 Or _
+                     InStr(1, value, "p.o. box", vbTextCompare) > 0)
+End Function
